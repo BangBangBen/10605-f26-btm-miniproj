@@ -134,9 +134,11 @@ $$\mathcal{L} = \mathcal{L}_{\text{CE}} + \alpha \cdot \mathcal{L}_{\text{aux}} 
 
 ## 5. Code & Submission Architecture
 
-Proposed files under `solutions/moe/` (copied into run output dir on save):
-- `btx_model_def.py`: Self-contained `BTXConfig`, `MoEMLP`, `BTXBlock`, `BTXGPT`, and `load_model(directory, device)`.
-- `train_btx.py`: Single self-contained training script accepting CLI args (`--out`, `--steps`, `--init`, `--aux-coef`, `--router-warmup`, `--top2-layers`, `--seed`, etc.), logging loss, per-layer expert load entropy/fractions, throughput, and writing `model.pt`, `model_def.py`, and `train.log`.
+Implemented files:
+- `src/moe/btx_model_def.py`: Self-contained `BTXConfig`, `MoEMLP`, `BTXBlock`, `BTXGPT`, and `load_model(directory, device)` (copied into `<out>/model_def.py` on save).
+- `src/moe/train_btx.py`: Single self-contained training script accepting CLI args (`--out`, `--steps`, `--shared-init`, `--aux-coef`, `--router-warmup-steps`, `--top2-layers`, `--seed`, etc.), logging loss, per-layer expert load fractions, throughput, and writing `model.pt`, `model_def.py`, and `train.log`.
+- `scripts/run_moe_experiments.sh`: Staged AWS `g5.xlarge` experiment runner (`m0`, `m1`, `m2_init`, `m2_router`, `m2_top2`, `m3`).
+- `scripts/bootstrap_eval.py`: General-purpose paired bootstrap evaluation utility over `dev/` windows.
 
 **Mandatory Verification Gate (before any full run):**
 ```bash
