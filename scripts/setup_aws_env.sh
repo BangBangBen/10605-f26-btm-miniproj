@@ -65,7 +65,8 @@ python3 -m pip install --no-cache-dir --upgrade pip
 python3 -m pip install --no-cache-dir \
   "torch==${TORCH_VERSION}" \
   numpy \
-  huggingface_hub
+  huggingface_hub \
+  boto3
 
 # ---- 4. Verify PyTorch CUDA support ------------------------------------------
 banner "4. Verifying PyTorch CUDA"

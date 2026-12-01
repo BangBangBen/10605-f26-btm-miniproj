@@ -15,6 +15,7 @@ import argparse
 import math
 import os
 import shutil
+import signal
 import sys
 import time
 from dataclasses import asdict
@@ -95,6 +96,22 @@ def parse_args():
         help="number of micro_batch windows per domain evaluated on val_pool",
     )
     parser.add_argument("--log-every", type=int, default=10, help="steps between training log lines")
+    parser.add_argument(
+        "--save-every",
+        type=int,
+        default=250,
+        help="steps between rolling checkpoint saves; 0 disables intermediate checkpoints",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="resume from <out>/checkpoint_latest.pt if it exists",
+    )
+    parser.add_argument(
+        "--keep-ckpt",
+        action="store_true",
+        help="keep checkpoint_latest.pt after clean training completion",
+    )
     parser.add_argument("--compile", action="store_true", help="wrap model with torch.compile")
     parser.add_argument("--seed", type=int, default=0, help="random seed")
     return parser.parse_args()
@@ -371,6 +388,93 @@ def evaluate_val_pool(model, val_pools, seq_len, micro_batch, eval_batches, devi
     return mean_loss, domain_losses
 
 
+def _config_to_dict(cfg):
+    """Serialize a ``BTXConfig`` into a plain dict with ``top2_layers`` as a list."""
+    return {**asdict(cfg), "top2_layers": list(cfg.top2_layers)}
+
+
+def _atomic_torch_save(payload, dst_path):
+    """Atomically write a PyTorch payload to ``dst_path`` via a PID-scoped temp file.
+
+    Args:
+        payload: Serializable object passed to ``torch.save``.
+        dst_path: Final destination file path.
+    """
+    tmp_path = f"{dst_path}.tmp.{os.getpid()}"
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, dst_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def save_resume_checkpoint(ckpt_path, next_step, raw_model, optimizer, rng, elapsed_s):
+    """Save a full resumable training checkpoint atomically.
+
+    Includes model weights, optimizer state, CPU/CUDA/NumPy RNG states, and cumulative
+    wall-clock time so resumed runs reproduce the exact data order and optimizer trajectory.
+
+    Args:
+        ckpt_path: Destination path (typically ``<out>/checkpoint_latest.pt``).
+        next_step: 0-based index of the next optimizer step to execute upon resume.
+        raw_model: Uncompiled ``BTXGPT`` module.
+        optimizer: Active ``AdamW`` optimizer instance.
+        rng: ``numpy.random.Generator`` used for data sampling.
+        elapsed_s: Cumulative elapsed training time in seconds.
+    """
+    payload = {
+        "next_step": int(next_step),
+        "config": _config_to_dict(raw_model.config),
+        "model_state_dict": raw_model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "torch_rng_state": torch.get_rng_state(),
+        "cuda_rng_state_all": torch.cuda.get_rng_state_all(),
+        "numpy_rng_state": rng.bit_generator.state,
+        "elapsed_s": float(elapsed_s),
+    }
+    _atomic_torch_save(payload, ckpt_path)
+
+
+def load_resume_checkpoint(ckpt_path, raw_model, optimizer, rng):
+    """Restore model, optimizer, and RNG states from a rolling training checkpoint.
+
+    Args:
+        ckpt_path: Path to ``checkpoint_latest.pt``.
+        raw_model: Uncompiled ``BTXGPT`` module whose architecture must match the checkpoint.
+        optimizer: ``AdamW`` optimizer instance to restore state into.
+        rng: ``numpy.random.Generator`` whose bit generator state will be restored.
+
+    Returns:
+        Tuple ``(start_step, prev_elapsed)`` with the next step index and prior elapsed seconds.
+
+    Raises:
+        ValueError: If the checkpoint architecture config disagrees with CLI flags.
+    """
+    # weights_only=False is required here because the checkpoint stores optimizer state
+    # and the NumPy bit_generator dict; exported model.pt remains weights_only=True compatible.
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    expected_config = _config_to_dict(raw_model.config)
+    saved_config = ckpt.get("config")
+    if saved_config != expected_config:
+        raise ValueError(
+            f"Resume checkpoint config mismatch for {ckpt_path}: "
+            f"checkpoint has {saved_config}, but current CLI flags built {expected_config}"
+        )
+    raw_model.load_state_dict(ckpt["model_state_dict"], strict=True)
+    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    torch.set_rng_state(ckpt["torch_rng_state"])
+    torch.cuda.set_rng_state_all(ckpt["cuda_rng_state_all"])
+    rng.bit_generator.state = ckpt["numpy_rng_state"]
+    start_step = int(ckpt["next_step"])
+    prev_elapsed = float(ckpt.get("elapsed_s", 0.0))
+    return start_step, prev_elapsed
+
+
 def main():
     """Run end-to-end BTX MoE initialization, training, internal validation, and checkpoint export."""
     # ---- 1. Settings & logging -----------------------------------------------------------------------
@@ -378,19 +482,38 @@ def main():
     assert args.batch_size % args.micro_batch == 0, "--batch-size must be a multiple of --micro-batch"
     assert args.steps > 0, "--steps must be positive"
     assert args.val_tokens >= 0, "--val-tokens must be >= 0"
+    assert args.save_every >= 0, "--save-every must be >= 0"
     assert 0.0 <= args.min_lr_ratio <= 1.0, "--min-lr-ratio must be in [0, 1]"
     if not torch.cuda.is_available():
         raise SystemExit("PyTorch sees no GPU: check nvidia-smi, and install torch==2.10.0 as in the README")
 
     device = "cuda"
     os.makedirs(args.out, exist_ok=True)
+    ckpt_path = os.path.join(args.out, "checkpoint_latest.pt")
+    resuming = args.resume and os.path.exists(ckpt_path)
+    # Remove any stale resume checkpoint on a fresh run so a crash cannot later auto-resume old state.
+    if not resuming and os.path.exists(ckpt_path):
+        os.remove(ckpt_path)
     log_path = os.path.join(args.out, "train.log")
-    log_file = open(log_path, "w")
+    log_file = open(log_path, "a" if resuming else "w")
 
     def log(message):
         print(message, flush=True)
         log_file.write(message + "\n")
         log_file.flush()
+
+    stop_requested = False
+    stop_signal = None
+
+    def _handle_stop_signal(signum, _frame):
+        nonlocal stop_requested, stop_signal
+        stop_requested = True
+        stop_signal = signum
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
 
     try:
         log(f"settings: {vars(args)}")
@@ -491,8 +614,18 @@ def main():
             s2_warmup = min(args.warmup, s2_total)
             return _cosine_schedule(s2_step, s2_total, s2_warmup)
 
-        # Optional Two-Stage router warmup: freeze non-router weights for Stage 1
-        if args.router_warmup_steps > 0:
+        # Optional checkpoint resumption (restores weights, optimizer, and CPU/CUDA/NumPy RNGs)
+        start_step = 0
+        prev_elapsed = 0.0
+        if resuming:
+            start_step, prev_elapsed = load_resume_checkpoint(ckpt_path, raw_model, optimizer, rng)
+            log(
+                f"resumed from checkpoint_latest.pt at step {start_step}/{args.steps} "
+                f"(prev_elapsed={prev_elapsed:.0f}s)"
+            )
+
+        # Optional Two-Stage router warmup: freeze non-router weights while in Stage 1
+        if args.router_warmup_steps > 0 and start_step < args.router_warmup_steps:
             trainable = 0
             for name, p in raw_model.named_parameters():
                 is_router = name.endswith("moe.router.weight")
@@ -500,17 +633,19 @@ def main():
                 if is_router:
                     trainable += p.numel()
             log(
-                f"stage 1 (router warmup): steps 0..{args.router_warmup_steps - 1}, "
+                f"stage 1 (router warmup): steps {start_step}..{args.router_warmup_steps - 1}, "
                 f"training {trainable:,} / {total_params:,} router parameters"
             )
             # Defer torch.compile until Stage 2 unfreeze to avoid AOTAutograd requires_grad mutation issues
             model = raw_model
         else:
+            for p in raw_model.parameters():
+                p.requires_grad = True
             model = torch.compile(raw_model) if args.compile else raw_model
 
         # ---- 5. Initial internal validation (step 0) -------------------------------------------------
         do_val = args.val_tokens > 0 and args.eval_every > 0
-        if do_val:
+        if do_val and start_step == 0:
             val_mean, val_per_dom = evaluate_val_pool(
                 model, val_pools, seq_len, args.micro_batch, args.eval_batches, device
             )
@@ -522,7 +657,7 @@ def main():
         torch.cuda.reset_peak_memory_stats()
         start_time = time.time()
 
-        for step in range(args.steps):
+        for step in range(start_step, args.steps):
             if args.router_warmup_steps > 0 and step == args.router_warmup_steps:
                 for p in raw_model.parameters():
                     p.requires_grad = True
@@ -554,6 +689,14 @@ def main():
                 aux_loss_f = aux_loss.float()
                 z_loss_f = z_loss.float()
                 loss = ce_loss + args.aux_coef * aux_loss_f + args.z_coef * z_loss_f
+                if not torch.isfinite(loss):
+                    err_msg = (
+                        f"Non-finite loss at step {step + 1}/{args.steps}: "
+                        f"loss={loss.item()} (ce={ce_loss.item()}, "
+                        f"aux={aux_loss_f.item()}, z={z_loss_f.item()})"
+                    )
+                    log(f"ERROR: {err_msg}")
+                    raise RuntimeError(err_msg)
                 (loss / accum).backward()
 
                 step_ce += ce_loss.item() / accum
@@ -566,18 +709,36 @@ def main():
                     step_fracs = step_fracs + f_tensor / accum
 
             trainable_params = [p for p in raw_model.parameters() if p.requires_grad]
-            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            if not torch.isfinite(grad_norm):
+                err_msg = (
+                    f"Non-finite grad_norm={grad_norm.item()} at step {step + 1}/{args.steps}; "
+                    f"aborting before optimizer.step() without overwriting checkpoints"
+                )
+                log(f"ERROR: {err_msg}")
+                raise RuntimeError(err_msg)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
 
             step_num = step + 1
+            elapsed = prev_elapsed + (time.time() - start_time)
+
+            if stop_requested:
+                save_resume_checkpoint(ckpt_path, step_num, raw_model, optimizer, rng, elapsed)
+                sig_name = signal.Signals(stop_signal).name if stop_signal is not None else "SIGNAL"
+                exit_code = 128 + int(stop_signal) if stop_signal is not None else 130
+                log(
+                    f"received {sig_name}: saved {ckpt_path} at step {step_num}/{args.steps} "
+                    f"(elapsed={elapsed:.0f}s); exiting cleanly"
+                )
+                sys.exit(exit_code)
+
             if step_num % args.log_every == 0 or step_num == args.steps:
                 mean_fracs = step_fracs.mean(dim=0).cpu().tolist()
                 min_frac = step_fracs.min().item()
                 max_frac = step_fracs.max().item()
                 frac_str = "[" + ", ".join(f"{v:.3f}" for v in mean_fracs) + "]"
                 peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
-                elapsed = time.time() - start_time
                 log(
                     f"step {step_num}/{args.steps} | ce {step_ce:.4f} | aux {step_aux:.4f} | "
                     f"z {step_z:.4f} | lr {cur_lr:.2e} | load {frac_str} "
@@ -591,13 +752,21 @@ def main():
                 dom_str = " | ".join(f"{d} {val_per_dom[d]:.4f}" for d in DOMAINS)
                 log(f"val step {step_num}/{args.steps} | mean {val_mean:.4f} | {dom_str}")
 
+            if args.save_every > 0 and step_num % args.save_every == 0 and step_num < args.steps:
+                save_resume_checkpoint(
+                    ckpt_path,
+                    step_num,
+                    raw_model,
+                    optimizer,
+                    rng,
+                    prev_elapsed + (time.time() - start_time),
+                )
+                log(f"checkpoint: saved {ckpt_path} at step {step_num}/{args.steps}")
+
         # ---- 7. Save model.pt & model_def.py ---------------------------------------------------------
         model_to_save = model._orig_mod if hasattr(model, "_orig_mod") else model
-        cfg_dict = {
-            **asdict(model_to_save.config),
-            "top2_layers": list(model_to_save.config.top2_layers),
-        }
-        torch.save(
+        cfg_dict = _config_to_dict(model_to_save.config)
+        _atomic_torch_save(
             {"config": cfg_dict, "state_dict": model_to_save.state_dict()},
             os.path.join(args.out, "model.pt"),
         )
@@ -605,11 +774,16 @@ def main():
             os.path.join(ROOT, "src", "moe", "btx_model_def.py"),
             os.path.join(args.out, "model_def.py"),
         )
+        if not args.keep_ckpt and os.path.exists(ckpt_path):
+            os.remove(ckpt_path)
+        total_elapsed = prev_elapsed + (time.time() - start_time)
         log(
             f"saved {args.out}/model.pt and {args.out}/model_def.py "
-            f"({time.time() - start_time:.0f}s of training)"
+            f"({total_elapsed:.0f}s of training)"
         )
     finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
         log_file.close()
 
 

@@ -18,6 +18,8 @@ WARMUP="${WARMUP:-50}"
 Z_COEF="${Z_COEF:-1e-3}"
 EVAL_EVERY="${EVAL_EVERY:-100}"
 LOG_EVERY="${LOG_EVERY:-25}"
+SAVE_EVERY="${SAVE_EVERY:-250}"
+FORCE="${FORCE:-0}"
 SEED="${SEED:-0}"
 
 banner() {
@@ -49,6 +51,9 @@ Stages:
 Environment overrides (optional):
   PYTHON, BATCH_SIZE, MICRO_BATCH, LR, ROUTER_LR_MULT, WARMUP, Z_COEF,
   EVAL_EVERY, LOG_EVERY, SEED
+  SAVE_EVERY      (default: 250; checkpoint interval in steps, 0 disables; m0 uses 0)
+  FORCE           (default: 0; when 0, skip completed runs & auto-resume checkpoints;
+                   when 1, force re-running training and submission)
   M3_STEPS        (default: 1800)
   M3_SHARED_INIT  (default: avg)
   M3_EXTRA_ARGS   (default: empty, e.g. "--router-warmup-steps 100 --top2-layers 8,9,10,11")
@@ -56,10 +61,41 @@ Environment overrides (optional):
 EOF
 }
 
+is_run_complete() {
+  local out_dir="$1"
+  [[ "$FORCE" != "1" ]] \
+    && [[ -f "${out_dir}/model.pt" ]] \
+    && [[ -f "${out_dir}/model_def.py" ]] \
+    && [[ -f "${out_dir}/submission.log" ]] \
+    && grep -q '"valid": true' "${out_dir}/submission.log"
+}
+
 run_train() {
   local out_dir="$1"
   shift
-  banner "Training: ${out_dir}"
+
+  if is_run_complete "$out_dir"; then
+    echo "Skipping training: ${out_dir} already completed (set FORCE=1 to re-run)"
+    return 0
+  fi
+
+  if [[ "$FORCE" != "1" && -f "${out_dir}/model.pt" && -f "${out_dir}/model_def.py" && ! -f "${out_dir}/checkpoint_latest.pt" ]]; then
+    echo "Skipping training: ${out_dir} already finished training (model.pt present, no pending checkpoint); proceeding to submission"
+    return 0
+  fi
+
+  local -a resume_args=()
+  if [[ "$FORCE" == "1" ]]; then
+    # Clear stale completion/checkpoint artifacts so an interrupted FORCE=1 re-run can resume cleanly.
+    rm -f "${out_dir}/submission.log" "${out_dir}/checkpoint_latest.pt"
+    banner "Training (forced fresh run): ${out_dir}"
+  elif [[ -f "${out_dir}/checkpoint_latest.pt" ]]; then
+    banner "Resuming training from checkpoint: ${out_dir}"
+    resume_args+=(--resume)
+  else
+    banner "Training: ${out_dir}"
+  fi
+
   "$PYTHON" "$TRAIN_SCRIPT" \
     --out "$out_dir" \
     --batch-size "$BATCH_SIZE" \
@@ -67,11 +103,17 @@ run_train() {
     --lr "$LR" \
     --router-lr-mult "$ROUTER_LR_MULT" \
     --z-coef "$Z_COEF" \
+    --save-every "$SAVE_EVERY" \
+    ${resume_args[@]+"${resume_args[@]}"} \
     "$@"
 }
 
 run_submit() {
   local out_dir="$1"
+  if is_run_complete "$out_dir"; then
+    echo "Skipping submission: ${out_dir} already completed (set FORCE=1 to re-run)"
+    return 0
+  fi
   banner "Evaluating submission: ${out_dir}"
   "$PYTHON" "$SUBMISSION_SCRIPT" "$out_dir"
 }
@@ -87,6 +129,7 @@ stage_m0() {
     --per-expert-ln2 \
     --eval-every 20 \
     --log-every 5 \
+    --save-every 0 \
     --seed "$SEED"
   run_submit runs/moe_m0_smoke
 }
@@ -109,8 +152,8 @@ stage_m1() {
 stage_m2_init() {
   banner "Stage M2 (init): Shared-init ablation (avg vs generalist)"
 
-  if [[ -f "runs/moe_m1_base/model_def.py" ]]; then
-    echo "Skipping avg init run: reusing existing M1 baseline at runs/moe_m1_base"
+  if is_run_complete "runs/moe_m1_base"; then
+    echo "Skipping avg init run: reusing completed M1 baseline at runs/moe_m1_base"
   else
     run_train runs/moe_m2_init_avg \
       --steps 500 \
