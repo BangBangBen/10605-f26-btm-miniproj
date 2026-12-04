@@ -139,6 +139,9 @@ class MoEMLP(nn.Module):
 
         if self.top_k == 1:
             top1_prob, top1_idx = router_probs.max(dim=-1)  # [N], [N]
+            # Straight-through normalization: forward scale is 1.0 (preserving pretrained FFN
+            # residual magnitude at step 0), while gradients still flow through top1_prob to router.
+            top1_scale = 1.0 + top1_prob - top1_prob.detach()
             out = torch.empty_like(x_flat)
             for e in range(self.n_experts):
                 mask = top1_idx == e
@@ -146,8 +149,7 @@ class MoEMLP(nn.Module):
                     # Sparse gather: only tokens routed to expert `e` execute its MLP matmuls.
                     x_e = x_flat[mask]
                     y_e = self._apply_expert(e, x_e)
-                    # Multiply by router probability so gradients flow back into `self.router`.
-                    out[mask] = (y_e * top1_prob[mask].to(y_e.dtype).unsqueeze(-1)).to(out.dtype)
+                    out[mask] = (y_e * top1_scale[mask].to(y_e.dtype).unsqueeze(-1)).to(out.dtype)
         else:
             top2_probs, top2_idx = router_probs.topk(2, dim=-1)  # [N, 2], [N, 2]
             # Renormalize selected top-2 probabilities so their weights sum to 1 per token.
