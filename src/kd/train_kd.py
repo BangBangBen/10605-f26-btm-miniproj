@@ -186,12 +186,15 @@ def main():
 
     # ---- 6. Evaluation: the leaderboard's metric on held-out pool tokens (and optionally dev) ---------
     tokens_seen = 0
+    eval_seconds = [0.0]  # time spent evaluating, left out of the per-step timing
 
     def evaluate(step, split, sets, max_tokens=None):
+        eval_start = time.time()
         model.eval()
         losses = {d: file_loss(model, toks if max_tokens is None else toks[:max_tokens + 1], args.eval_batch, device)
                   for d, toks in sets.items()}
         model.train()
+        eval_seconds[0] += time.time() - eval_start
         mean = sum(losses.values()) / len(losses)
         elapsed = time.time() - START
         log(f"eval {split:<5} step {step} | " + " | ".join(f"{d} {v:.4f}" for d, v in losses.items())
@@ -241,7 +244,7 @@ def main():
 
         done = step + 1
         if done % args.log_every == 0 or done == args.steps:
-            per_step = (time.time() - train_start) / done
+            per_step = (time.time() - train_start - eval_seconds[0]) / done
             eta = per_step * (args.steps - done)
             line = f"step {done}/{args.steps} | loss {stats['loss']:.4f} | ce {stats['ce']:.4f}"
             if use_teacher:
