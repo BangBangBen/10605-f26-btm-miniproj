@@ -112,6 +112,11 @@ def parse_args():
         action="store_true",
         help="keep checkpoint_latest.pt after clean training completion",
     )
+    parser.add_argument(
+        "--balanced-microbatch",
+        action="store_true",
+        help="sample equal sequences from each domain per micro-batch (requires micro_batch %% 4 == 0)",
+    )
     parser.add_argument("--compile", action="store_true", help="wrap model with torch.compile")
     parser.add_argument("--seed", type=int, default=0, help="random seed")
     return parser.parse_args()
@@ -480,6 +485,11 @@ def main():
     # ---- 1. Settings & logging -----------------------------------------------------------------------
     args = parse_args()
     assert args.batch_size % args.micro_batch == 0, "--batch-size must be a multiple of --micro-batch"
+    if args.balanced_microbatch:
+        assert args.micro_batch % len(DOMAINS) == 0, (
+            f"--balanced-microbatch requires --micro-batch ({args.micro_batch}) "
+            f"to be a multiple of {len(DOMAINS)}"
+        )
     assert args.steps > 0, "--steps must be positive"
     assert args.val_tokens >= 0, "--val-tokens must be >= 0"
     assert args.save_every >= 0, "--save-every must be >= 0"
@@ -572,10 +582,17 @@ def main():
 
         def get_batch(n):
             rows = []
-            for _ in range(n):
-                pool = train_pool_list[rng.integers(len(train_pool_list))]
-                start = rng.integers(len(pool) - seq_len - 1)
-                rows.append(pool[start : start + seq_len + 1])
+            if args.balanced_microbatch:
+                per_domain = n // len(train_pool_list)
+                for pool in train_pool_list:
+                    for _ in range(per_domain):
+                        start = rng.integers(len(pool) - seq_len - 1)
+                        rows.append(pool[start : start + seq_len + 1])
+            else:
+                for _ in range(n):
+                    pool = train_pool_list[rng.integers(len(train_pool_list))]
+                    start = rng.integers(len(pool) - seq_len - 1)
+                    rows.append(pool[start : start + seq_len + 1])
             xy = torch.from_numpy(np.stack(rows).astype(np.int64)).to(device)
             return xy[:, :-1], xy[:, 1:]
 
