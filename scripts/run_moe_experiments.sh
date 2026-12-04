@@ -37,13 +37,16 @@ Stages:
               (parameters <= 300M, active <= 150M, causal: yes)
   m1          500-step Top-1 BTX baseline (avg shared init, aux=0.01, per-expert ln2)
               + create_submission.py
-  m2_init     Shared-init ablation (500 steps each): avg vs generalist
+  m2_w1       Wave 1 ablations (500 steps each): m2_init + m2_top2
+  m2_init     Shared-init ablation (500 steps each): avg (reuses m1_st) vs generalist
               + create_submission.py
   m2_router   Router stability ablations (500 steps each):
               router-warmup=100, aux=0.0, aux=0.05, shared-ln2
               + create_submission.py
   m2_top2     Routing capacity ablation (500 steps): top-2 on layers 8,9,10,11
               + create_submission.py (verify active <= 150M)
+  m2_w3       Wave 3 ablations (500 steps each): top2_last5 (7,8,9,10,11) +
+              peak LR sweep (1.5e-4, 6e-4) on top2_last4 + create_submission.py
   m3          Final full-budget runs (seed 0 and seed 1) + create_submission.py
               + paired bootstrap_eval.py
   help        Show this message
@@ -57,7 +60,7 @@ Environment overrides (optional):
   M3_STEPS        (default: 1800)
   M3_SHARED_INIT  (default: avg)
   M3_EXTRA_ARGS   (default: empty, e.g. "--router-warmup-steps 100 --top2-layers 8,9,10,11")
-  M3_BASELINE_DIR (default: runs/moe_m1_base; compared via bootstrap_eval.py if present)
+  M3_BASELINE_DIR (default: runs/moe_m1_st; compared via bootstrap_eval.py if present)
 EOF
 }
 
@@ -152,8 +155,8 @@ stage_m1() {
 stage_m2_init() {
   banner "Stage M2 (init): Shared-init ablation (avg vs generalist)"
 
-  if is_run_complete "runs/moe_m1_base"; then
-    echo "Skipping avg init run: reusing completed M1 baseline at runs/moe_m1_base"
+  if is_run_complete "runs/moe_m1_st"; then
+    echo "Skipping avg init run: reusing completed M1-ST baseline at runs/moe_m1_st"
   else
     run_train runs/moe_m2_init_avg \
       --steps 500 \
@@ -249,10 +252,58 @@ stage_m2_top2() {
   run_submit runs/moe_m2_top2_last4
 }
 
+stage_m2_w1() {
+  stage_m2_init
+  stage_m2_top2
+}
+
+stage_m2_w3() {
+  banner "Stage M2 (W3): 5-layer Top-2 & Peak LR sweep on Top-2"
+
+  run_train runs/moe_m2_top2_last5 \
+    --steps 500 \
+    --warmup "$WARMUP" \
+    --router-warmup-steps 0 \
+    --aux-coef 0.01 \
+    --shared-init avg \
+    --per-expert-ln2 \
+    --top2-layers 7,8,9,10,11 \
+    --eval-every "$EVAL_EVERY" \
+    --log-every "$LOG_EVERY" \
+    --seed "$SEED"
+  run_submit runs/moe_m2_top2_last5
+
+  LR=1.5e-4 run_train runs/moe_m2_top2_lr15e4 \
+    --steps 500 \
+    --warmup "$WARMUP" \
+    --router-warmup-steps 0 \
+    --aux-coef 0.01 \
+    --shared-init avg \
+    --per-expert-ln2 \
+    --top2-layers 8,9,10,11 \
+    --eval-every "$EVAL_EVERY" \
+    --log-every "$LOG_EVERY" \
+    --seed "$SEED"
+  run_submit runs/moe_m2_top2_lr15e4
+
+  LR=6e-4 run_train runs/moe_m2_top2_lr6e4 \
+    --steps 500 \
+    --warmup "$WARMUP" \
+    --router-warmup-steps 0 \
+    --aux-coef 0.01 \
+    --shared-init avg \
+    --per-expert-ln2 \
+    --top2-layers 8,9,10,11 \
+    --eval-every "$EVAL_EVERY" \
+    --log-every "$LOG_EVERY" \
+    --seed "$SEED"
+  run_submit runs/moe_m2_top2_lr6e4
+}
+
 stage_m3() {
-  local m3_steps="${M3_STEPS:-1800}"
+  local m3_steps="${M3_STEPS:-2200}"
   local m3_shared_init="${M3_SHARED_INIT:-avg}"
-  local m3_baseline="${M3_BASELINE_DIR:-runs/moe_m1_base}"
+  local m3_baseline="${M3_BASELINE_DIR:-runs/moe_m1_st}"
   local -a extra_args=()
 
   if [[ -n "${M3_EXTRA_ARGS:-}" ]]; then
@@ -296,9 +347,11 @@ STAGE="${1:-help}"
 case "$STAGE" in
   m0)        stage_m0 ;;
   m1)        stage_m1 ;;
+  m2_w1)     stage_m2_w1 ;;
   m2_init)   stage_m2_init ;;
   m2_router) stage_m2_router ;;
   m2_top2)   stage_m2_top2 ;;
+  m2_w3)     stage_m2_w3 ;;
   m3)        stage_m3 ;;
   help|-h|--help)
     usage

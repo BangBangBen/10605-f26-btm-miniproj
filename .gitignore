@@ -2,5 +2,6 @@ models/
 pool/
 runs/
 results/
+local_doc/
 __pycache__/
 submission.zip
