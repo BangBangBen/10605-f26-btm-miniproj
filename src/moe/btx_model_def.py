@@ -34,11 +34,20 @@ class BTXConfig(gpt.Config):
             to preserve its original input distribution; if False, a single ``ln_2`` is shared.
         top2_layers: Layer indices (0-based) that use Top-2 routing instead of Top-1.
             Capped at 5 layers to stay strictly under the 150M active-parameter limit.
+        dispatch_chunk: Each expert processes its tokens in zero-padded blocks of exactly this many
+            rows (0: one block of whatever size). A GEMM's kernel, and so its rounding, depends on
+            the number of rows; with variable-size blocks, changing later tokens perturbs earlier
+            tokens' hidden states by ~1e-6, which flips any token whose top-2 router probabilities
+            are tied and fails create_submission's causality check. Fixed-size blocks make every
+            token's result independent of the other tokens. Padding costs at most
+            n_experts * (dispatch_chunk - 1) rows per layer: with 128, at most +14M of the estimated
+            active parameters on a 2,048-token window (about 138M worst case, under 150M).
     """
 
     n_experts: int = 4
     per_expert_ln2: bool = True
     top2_layers: tuple[int, ...] = ()
+    dispatch_chunk: int = 128
 
     def __post_init__(self) -> None:
         """Normalize ``top2_layers`` and validate MoE parameter-budget constraints."""
@@ -88,6 +97,7 @@ class MoEMLP(nn.Module):
         self.n_experts = config.n_experts
         self.top_k = top_k
         self.per_expert_ln2 = config.per_expert_ln2
+        self.dispatch_chunk = config.dispatch_chunk
 
         # Bias-free linear gate initialized near zero so initial routing is approximately uniform.
         self.router = nn.Linear(config.n_embd, config.n_experts, bias=False)
@@ -116,6 +126,19 @@ class MoEMLP(nn.Module):
         else:
             x_e = self.ln_2(x_e)
         return self.experts[expert_idx](x_e)
+
+    def _apply_expert_rows(self, expert_idx: int, x_e: torch.Tensor) -> torch.Tensor:
+        """``_apply_expert`` in zero-padded blocks of exactly ``dispatch_chunk`` rows, so each row's
+        result does not depend on how many other tokens were routed to the expert (see BTXConfig)."""
+        chunk = self.dispatch_chunk
+        n = x_e.shape[0]
+        if chunk <= 0:
+            return self._apply_expert(expert_idx, x_e)
+        pad = (-n) % chunk
+        if pad:
+            x_e = torch.cat([x_e, x_e.new_zeros(pad, x_e.shape[1])])
+        blocks = [self._apply_expert(expert_idx, x_e[i : i + chunk]) for i in range(0, n + pad, chunk)]
+        return torch.cat(blocks)[:n]
 
     def forward(self, x: torch.Tensor, return_aux: bool = False):
         """Route tokens sparsely through top-k experts and optionally compute MoE auxiliary losses.
@@ -148,7 +171,7 @@ class MoEMLP(nn.Module):
                 if mask.any():
                     # Sparse gather: only tokens routed to expert `e` execute its MLP matmuls.
                     x_e = x_flat[mask]
-                    y_e = self._apply_expert(e, x_e)
+                    y_e = self._apply_expert_rows(e, x_e)
                     out[mask] = (y_e * top1_scale[mask].to(y_e.dtype).unsqueeze(-1)).to(out.dtype)
         else:
             top2_probs, top2_idx = router_probs.topk(2, dim=-1)  # [N, 2], [N, 2]
@@ -160,7 +183,7 @@ class MoEMLP(nn.Module):
                     mask = top2_idx[:, k] == e
                     if mask.any():
                         x_e = x_flat[mask]
-                        y_e = self._apply_expert(e, x_e)
+                        y_e = self._apply_expert_rows(e, x_e)
                         out[mask] = out[mask] + (
                             y_e * top2_weights[mask, k].to(y_e.dtype).unsqueeze(-1)
                         ).to(out.dtype)
