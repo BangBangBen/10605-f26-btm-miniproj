@@ -39,7 +39,8 @@ class BTXConfig(gpt.Config):
             the number of rows; with variable-size blocks, changing later tokens perturbs earlier
             tokens' hidden states by ~1e-6, which flips any token whose top-2 router probabilities
             are tied and fails create_submission's causality check. Fixed-size blocks make every
-            token's result independent of the other tokens. Padding costs at most
+            token's result independent of the other tokens (applied in eval mode only, where the
+            model is scored and checked; training is unchanged). Padding costs at most
             n_experts * (dispatch_chunk - 1) rows per layer: with 128, at most +14M of the estimated
             active parameters on a 2,048-token window (about 138M worst case, under 150M).
     """
@@ -129,10 +130,12 @@ class MoEMLP(nn.Module):
 
     def _apply_expert_rows(self, expert_idx: int, x_e: torch.Tensor) -> torch.Tensor:
         """``_apply_expert`` in zero-padded blocks of exactly ``dispatch_chunk`` rows, so each row's
-        result does not depend on how many other tokens were routed to the expert (see BTXConfig)."""
+        result does not depend on how many other tokens were routed to the expert (see BTXConfig).
+        Only in eval mode, where the model is scored and checked for causality: training computes the
+        same function in one block per expert, without the padding's memory and time."""
         chunk = self.dispatch_chunk
         n = x_e.shape[0]
-        if chunk <= 0:
+        if chunk <= 0 or self.training:
             return self._apply_expert(expert_idx, x_e)
         pad = (-n) % chunk
         if pad:
