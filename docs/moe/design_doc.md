@@ -1,7 +1,7 @@
 # Design Doc: Branch-Train-Mix (BTX / Sparse MoE)
 
 **Owner:** MoE Experiment Lead  
-**Status:** Draft  
+**Status:** Active (M0/M1-ST Complete; M2 Planned)  
 **Target:** Beat `generalist` (**3.156**) significantly and approach per-domain oracle (**2.78**) within all course rules.
 
 ---
@@ -15,7 +15,7 @@ All numbers are derived from the released GPT-2 small architecture (`L=12`, `C=7
 | Total Parameters | ≤ 300,000,000 | **~295.3M** (4 FFN experts/layer) | ✅ (~4.7M margin) |
 | Active Parameters / Token | ≤ 150,000,000 | **~123.6M** (Top-1) / **≤ 147.1M** (Hybrid Top-2, ≤ 5 layers) | ✅ |
 | Causality | Max diff ≤ 1e-3 before cut | Token-level, **dropless** sparse dispatch | ✅ |
-| Compute Time (Final Script) | ≤ 2.0 hours on 1× A10G | Target **1.3–1.7 hours** (~1,500–2,500 steps) | ✅ |
+| Compute Time (Final Script) | ≤ 2.0 hours on 1× A10G | Target **1.5–1.6 hours** (~2,200–2,300 steps) | ✅ |
 | Reproducibility | Dev diff ≤ 0.005 on re-run | Fixed seeds (`torch`, `numpy`), deterministic sampling | ✅ |
 
 > **Hard Red Lines:**
@@ -62,8 +62,9 @@ For each transformer block's MoE-FFN layer given input `x` of shape `[B, T, C]`:
    router_probs = F.softmax(router_logits, dim=-1)       # [N, 4]
    top1_prob, top1_idx = router_probs.max(dim=-1)        # [N], [N]
    ```
-3. **Dropless Sparse Dispatch** (executes matmul only on tokens assigned to each expert):
+3. **Dropless Sparse Dispatch with Straight-Through Top-1 Normalization** (executes matmul only on tokens assigned to each expert):
    ```python
+   top1_scale = 1.0 + top1_prob - top1_prob.detach()  # forward=1.0, backward grad flows to router
    out = torch.empty_like(x_flat)
    for e in range(4):
        mask = (top1_idx == e)
@@ -71,13 +72,13 @@ For each transformer block's MoE-FFN layer given input `x` of shape `[B, T, C]`:
            x_e = x_flat[mask]
            # Optional per-expert ln_2: x_e = self.ln_2_experts[e](x_e)
            y_e = self.experts[e](x_e)
-           out[mask] = y_e * top1_prob[mask].to(y_e.dtype).unsqueeze(-1)
+           out[mask] = (y_e * top1_scale[mask].to(y_e.dtype).unsqueeze(-1)).to(out.dtype)
    ```
 4. Reshape back to `[B, T, C]` and add residual connection.
 
 **Why this works cleanly:**
 - **True sparse FLOPs:** Each token passes through exactly 1 expert's `c_fc` and `c_proj`, so `FlopCounterMode` measures ~123.6M active params.
-- **Gradient flow to router:** Multiplying `y_e` by `top1_prob` passes gradients back into `self.router` (Switch Transformer formulation).
+- **Preserves pretrained residual scale & prevents collapse:** Raw `y_e * top1_prob` shrinks FFN outputs 4× at Step 0 (`top1_prob ≈ 0.25`, causing initial `val_pool` loss `12.10` and shortcut router collapse). Straight-Through (`1.0 + top1_prob - top1_prob.detach()`) keeps forward scale at `1.0` (Step 0 `val_pool = 3.82`) while preserving gradient flow into `self.router`. Empirically validated in M1-ST (`-0.0967` dev nats vs. raw `y_e * top1_prob`, `p = 2e-4`).
 - **Strict causality:** Every token's routing decision and FFN output depends solely on its own `x_t`. No cross-token batch stats, no capacity dropping.
 - **muP preservation:** Keep `config.width_mult` and `config.attn_mult` from the released header; divide final `ln_f(x)` by `width_mult` before `lm_head`.
 
@@ -124,19 +125,20 @@ $$\mathcal{L} = \mathcal{L}_{\text{CE}} + \alpha \cdot \mathcal{L}_{\text{aux}} 
   - **Stage 2 (Joint Fine-Tuning):** Unfreeze all parameters; linear warmup (e.g., 5% of steps) followed by cosine or linear decay to `0.1 * lr` (or `0`).
 
 ### 4.4 Compute, VRAM & Throughput Plan (1× A10G, 24 GB)
-- **Static VRAM (295M params, fp32 master + grad + AdamW m/v):** ~4.72 GB.
-- **Activations (`bf16` autocast, `T=2048`):** With `micro_batch=4` (or `2` if tight), fits comfortably within 24 GB VRAM without needing activation checkpointing.
-- **Batch Size:** Effective `batch_size=32` sequences (`65,536` tokens/step), `accum = batch_size // micro_batch`.
-- **Expected Speed:** Reference dense 124M (`short_training.py`) runs at ~1.8s/step (~6 min / 200 steps). With sparse MoE dispatch overhead (~1.3–1.8×), expect ~2.4–3.2s/step → **~1,500–2,200 steps (~100M–145M tokens) in 1.2–1.6 hours**, safely under the 2-hour hard cap.
-- **Optimization:** Profile `torch.compile` and sorted-index dispatch; ensure compile overhead + training stays well below 2 hours on a fresh `g5.xlarge`.
+- **Measured Peak VRAM (`micro_batch=4`, `T=2048`, `bf16` autocast):** **13.39 GiB** (comfortably within 24 GB VRAM without activation checkpointing).
+- **Batch Size:** Effective `batch_size=32` sequences (`65,536` tokens/step), `accum = batch_size // micro_batch = 8`.
+- **Measured Speed (M1-ST, 500 steps):** **1,270s (~21.2 min)** total (~**2.54 s/step** including periodic `val_pool` evals and checkpoint save; steady-state ~2.44 s/step). Within the 2-hour hard cap (leaving ~20–25 min safety buffer), M3 can safely run **~2,200–2,300 steps (~144M–151M tokens)** in ~93–97 min.
+- **`torch.compile` Benchmark Result:** Benchmarked 30 steps eager vs. `--compile` on A10G; data-dependent boolean-mask indexing in `_apply_expert` hits `torch._dynamo` `recompile_limit (8)` and falls back to eager (**0.0% steady-state speedup**, `+16s` startup overhead). Keep `--compile` **disabled** for M2/M3.
 
 ---
 
 ## 5. Code & Submission Architecture
 
-Proposed files under `solutions/moe/` (copied into run output dir on save):
-- `btx_model_def.py`: Self-contained `BTXConfig`, `MoEMLP`, `BTXBlock`, `BTXGPT`, and `load_model(directory, device)`.
-- `train_btx.py`: Single self-contained training script accepting CLI args (`--out`, `--steps`, `--init`, `--aux-coef`, `--router-warmup`, `--top2-layers`, `--seed`, etc.), logging loss, per-layer expert load entropy/fractions, throughput, and writing `model.pt`, `model_def.py`, and `train.log`.
+Implemented files:
+- `src/moe/btx_model_def.py`: Self-contained `BTXConfig`, `MoEMLP`, `BTXBlock`, `BTXGPT`, and `load_model(directory, device)` (copied into `<out>/model_def.py` on save).
+- `src/moe/train_btx.py`: Single self-contained training script accepting CLI args (`--out`, `--steps`, `--shared-init`, `--aux-coef`, `--router-warmup-steps`, `--top2-layers`, `--seed`, etc.), logging loss, per-layer expert load fractions, throughput, and writing `model.pt`, `model_def.py`, and `train.log`.
+- `scripts/run_moe_experiments.sh`: Staged AWS `g5.xlarge` experiment runner (`m0`, `m1`, `m2_init`, `m2_router`, `m2_top2`, `m3`).
+- `scripts/bootstrap_eval.py`: General-purpose paired bootstrap evaluation utility over `dev/` windows.
 
 **Mandatory Verification Gate (before any full run):**
 ```bash
@@ -152,14 +154,17 @@ Verify in `submission.log`:
 
 ## 6. Phased Experiment & Ablation Roadmap
 
-| Milestone | Experiment | Steps / Est. Time | Goal / Decision Criteria |
-| :--- | :--- | :--- | :--- |
-| **M0: Smoke & Compliance** | 20-step Top-1 BTX + `create_submission.py` | 20 steps (~2 min) | Confirm params ~295.3M, active ~123.6M, `causal: yes`, zero NaNs |
-| **M1: Baseline BTX** | Top-1 BTX, avg shared init, $\alpha=0.01$, joint FT | 500 steps (~25 min) | Establish BTX learning curve & router load balance; verify > `generalist` (3.156) |
-| **M2a: Shared Init Ablation** | Compare shared init: `avg` vs `generalist` vs `TIES` | 3 × 500 steps (~1.3 h) | Pick best shared initialization on `val_pool` |
-| **M2b: Router & Stability** | Router warmup (0 vs 100 steps), $\alpha \in \{0, 0.01, 0.05\}$, per-expert `ln_2` | 4 × 500 steps (~1.8 h) | Prevent router collapse; maximize routing specialization |
-| **M2c: Routing Capacity** | Top-1 (all 12 layers) vs Hybrid Top-2 (last 4–5 layers, ~147M active) | 2 × 500 steps (~1.0 h) | Check if extra active capacity on top layers improves `val_pool` loss |
-| **M3: Scaling & Final Run** | Best config scaled to ~1.5–1.7h budget + seed reproducibility check | 2 × ~2,000 steps (~3.5 h) | Final leaderboard submission; verify re-run variance ≤ 0.005 |
+| Milestone | Experiment | Steps / Est. Time | Goal / Decision Criteria | Status |
+| :--- | :--- | :--- | :--- | :---: |
+| **M0: Smoke & Compliance** | 20-step Top-1 BTX + `create_submission.py` | 20 steps (~2 min) | Confirm params ~295.3M, active ~123.6M, `causal: yes`, zero NaNs | ✅ Done |
+| **M1: Baseline & ST Fix** | 500-step Top-1 BTX (`y_e * p`: dev `3.2125`) → **M1-ST** (Straight-Through: dev **`3.1157`**) + `--compile` bench | 2 × 500 steps (~40 min) | Beat `generalist` (`3.156`) at 500 steps (`-0.0403`); eliminate collapse (`aux=1.043`); confirm `--compile` OFF | ✅ Done |
+| **M2-W1: Init & Capacity** | `m2_init_gen` (`generalist` shared init vs `avg`) & `m2_top2_last4` (Top-2 on layers 8–11, ~142.4M active) | 2 × 500 steps (~45 min) | Highest-leverage init & routing-capacity ablations on `val_pool` | Planned |
+| **M2-W2: Router & LN2** | `m2_rw100` (router warmup=100), `m2_aux0` (`aux=0`), `m2_aux005` (`aux=0.05`), `m2_shared_ln2` | 4 × 500 steps (~82 min) | Router stability, `L_aux` necessity, and per-expert vs shared `ln_2` ablations | Planned |
+| **M2-W3: Combo & LR Search** | Combine W1+W2 winners (`m2_combo`) + lightweight `lr` sweep (`{1.5e-4, 3e-4, 6e-4}`); optional 5-layer Top-2 / balanced micro-batch sampling + paired bootstrap vs M1-ST | 3–4 × 500 steps (~1.2–1.5 h) | Lock in best architecture + peak LR strictly via `val_pool`; verify statistical significance | Planned |
+| **M2-TIES *(Optional)*** | Shared init from Method 1/2 checkpoint (`--shared-init ckpt:<path>`) | 500 steps (~21 min) | Test synergy with teammates' Task Vector / TIES checkpoints once ready | Optional |
+| **M3: Scaling & Final Run** | Best M2 config scaled to **~2,200–2,300 steps** (~95 min) × 2 seeds (`seed=0, 1`) + paired bootstrap | 2 × ~2,200 steps (~3.5 h) | Final leaderboard submission (≤ 2h cap with ~25 min buffer); verify re-run variance ≤ 0.005 | Planned |
+
+**Total Estimated Compute:** ~8.0 A10G-hours (comfortably under the 12.0 A10G-hours budgeted in `docs/proposal.md`).
 
 ---
 
