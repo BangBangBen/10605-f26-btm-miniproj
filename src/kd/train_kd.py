@@ -7,7 +7,8 @@ Every micro-batch is drawn from a single domain's pool, so its teacher is known:
     loss = alpha * tau^2 * KL(teacher_tau || student_tau) + (1 - alpha) * CE(student, next token)
 
 alpha = 0 is plain next-token fine-tuning on the same data mix (the CE baseline: no teacher forward is run),
-alpha = 1 is pure distillation. The student starts from the generalist (or the seed) and keeps the provided
+alpha = 1 is pure distillation; --alpha-end anneals alpha linearly over the run (BAM's teacher annealing), and
+--teacher-select mince picks, per sequence, whichever expert predicts it best (FuseLLM's MinCE). The student starts from the generalist (or the seed) and keeps the provided
 architecture, so it is saved as model.bin in the released format and loaded by solutions/gpt_model_def.py.
 
 The last --val-tokens of every pool file are held out (never trained on) as an internal validation split for
@@ -61,6 +62,11 @@ def parse_args():
     p.add_argument("--weight-decay", type=float, default=0.3816, help="the provided models' own weight decay")
     # distillation
     p.add_argument("--alpha", type=float, default=1.0, help="weight of the KD loss; 1 - alpha goes to next-token CE")
+    p.add_argument("--alpha-end", type=float, default=None,
+                   help="teacher annealing (BAM): alpha moves linearly from --alpha to this by the last step")
+    p.add_argument("--teacher-select", choices=["domain", "mince"], default="domain",
+                   help="domain: the batch's own expert; mince: per sequence, the expert with the lowest "
+                        "next-token loss (FuseLLM's MinCE), which runs all four experts (about 2x slower)")
     p.add_argument("--tau", type=float, default=1.0, help="distillation temperature")
     p.add_argument("--generalist-weight", type=float, default=0.0,
                    help="teacher = (1 - w) * domain expert + w * generalist, mixed in probability space")
@@ -69,7 +75,7 @@ def parse_args():
     # evaluation and logging
     p.add_argument("--val-tokens", type=int, default=1_000_000, help="tokens held out from the end of each pool")
     p.add_argument("--val-eval-tokens", type=int, default=262_144,
-                   help="held-out tokens per domain scored at each periodic evaluation (all of them at the end)")
+                   help="held-out tokens per domain scored at each periodic evaluation (and all at the end)")
     p.add_argument("--val-every", type=int, default=250, help="steps between held-out evaluations (0: only at the end)")
     p.add_argument("--dev-every", type=int, default=0,
                    help="steps between dev-set evaluations, for loss-vs-compute curves (0: never)")
@@ -85,7 +91,11 @@ def main():
     # ---- 1. Settings ---------------------------------------------------------------------------------
     args = parse_args()
     assert args.batch_size % args.micro_batch == 0, "--batch-size must be a multiple of --micro-batch"
-    assert 0.0 <= args.alpha <= 1.0 and args.tau > 0 and 0.0 <= args.generalist_weight <= 1.0
+    if args.alpha_end is None:
+        args.alpha_end = args.alpha
+    assert 0.0 <= args.alpha <= 1.0 and 0.0 <= args.alpha_end <= 1.0 and args.tau > 0
+    assert 0.0 <= args.generalist_weight <= 1.0
+    assert args.teacher_select == "domain" or args.generalist_weight == 0, "mince picks among the experts only"
     device = args.device
     if device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("PyTorch sees no GPU: check nvidia-smi, and install torch==2.10.0 as in the README")
@@ -114,7 +124,7 @@ def main():
     seq_len = model.config.block_size
     log(f"student: {sum(p.numel() for p in model.parameters()):,} parameters from {init_path}")
 
-    use_teacher = args.alpha > 0
+    use_teacher = max(args.alpha, args.alpha_end) > 0
     w_gen = args.generalist_weight
     teachers = {}
     if use_teacher:
@@ -175,6 +185,29 @@ def main():
             logp = lp if logp is None else torch.logaddexp(logp, lp)
         return logp
 
+    @torch.no_grad()
+    def mince_logprobs(x, y):
+        """Per sequence, the expert with the lowest next-token loss on it: (log probs [batch * length, vocab]
+        at temperature tau, index into DOMAINS of each sequence's chosen expert)."""
+        best_logp = best_ce = choice = None
+        for i, e in enumerate(DOMAINS):
+            with torch.autocast(device, dtype=torch.bfloat16):
+                logits = run_teacher[e](x)
+            lp = F.log_softmax(logits.float() / args.tau, dim=-1)  # [batch, length, vocab]
+            if args.tau == 1:
+                ce = -lp.gather(-1, y.unsqueeze(-1)).squeeze(-1).mean(1)
+            else:
+                ce = F.cross_entropy(logits.float().transpose(1, 2), y, reduction="none").mean(1)
+            del logits
+            if best_logp is None:
+                best_logp, best_ce, choice = lp, ce, torch.zeros_like(y[:, 0])
+                continue
+            for b in (ce < best_ce).nonzero().flatten().tolist():  # row by row: no second full-size buffer
+                best_logp[b].copy_(lp[b])
+                best_ce[b], choice[b] = ce[b], i
+            del lp
+        return best_logp.flatten(0, 1), choice
+
     # ---- 5. Optimizer: AdamW with the muP groups, linear warmup then linear decay to zero -------------
     optimizer = torch.optim.AdamW(gpt.optimizer_groups(model, args.weight_decay), lr=args.lr, betas=(0.9, 0.95),
                                   eps=1e-8, fused=device == "cuda")
@@ -183,6 +216,9 @@ def main():
         if step < args.warmup:
             return args.lr * (step + 1) / args.warmup
         return args.lr * (1 - (step - args.warmup) / max(1, args.steps - args.warmup))
+
+    def alpha_at(step):
+        return args.alpha + (args.alpha_end - args.alpha) * step / max(1, args.steps - 1)
 
     # ---- 6. Evaluation: the leaderboard's metric on held-out pool tokens (and optionally dev) ---------
     tokens_seen = 0
@@ -210,11 +246,17 @@ def main():
     for step in range(args.steps):
         for group in optimizer.param_groups:
             group["lr"] = lr_at(step) * group["lr_mult"]  # muP: hidden matrices get lr / width_mult
-        stats = {"loss": 0.0, "kd": 0.0, "ce": 0.0, "teacher_ce": 0.0}
+        alpha = alpha_at(step)
+        stats = {"loss": 0.0, "kd": 0.0, "ce": 0.0, "teacher_ce": 0.0, "own_teacher": 0.0}
         for d in domain_order():
             x, y = get_batch(d, args.micro_batch)
             target = y.reshape(-1)
-            logp_t = teacher_logprobs(d, x) if use_teacher else None
+            logp_t = None
+            if use_teacher and args.teacher_select == "mince":
+                logp_t, choice = mince_logprobs(x, y)
+                stats["own_teacher"] += (choice == DOMAINS.index(d)).float().mean().item() / accum
+            elif use_teacher:
+                logp_t = teacher_logprobs(d, x)
             with torch.autocast(device, dtype=torch.bfloat16):
                 logits = train_model(x)
             logits = logits.float().flatten(0, 1)
@@ -222,11 +264,11 @@ def main():
             loss = 0.0
             if use_teacher:
                 kd = F.kl_div(logp_s, logp_t, log_target=True, reduction="batchmean") * args.tau ** 2
-                loss = loss + args.alpha * kd
+                loss = loss + alpha * kd
                 stats["kd"] += kd.item() / accum
-            if args.alpha < 1 or not use_teacher:
+            if alpha < 1 or not use_teacher:
                 ce = F.nll_loss(logp_s, target) if (use_teacher and args.tau == 1) else F.cross_entropy(logits, target)
-                loss = loss + (1 - args.alpha) * ce
+                loss = loss + (1 - alpha) * ce
                 stats["ce"] += ce.item() / accum
             else:  # pure KD: still report the student's next-token loss on this batch
                 with torch.no_grad():
@@ -251,6 +293,10 @@ def main():
                 line += f" | kd {stats['kd']:.4f}"
                 if args.tau == 1:
                     line += f" | teacher_ce {stats['teacher_ce']:.4f}"
+                if args.alpha_end != args.alpha:
+                    line += f" | alpha {alpha:.3f}"
+                if args.teacher_select == "mince":
+                    line += f" | own_teacher {stats['own_teacher']:.2f}"
             log(line + f" | lr {lr_at(step):.2e} | {per_step:.2f}s/step | elapsed {time.time() - START:.0f}s"
                 + f" | eta {eta:.0f}s")
         if args.val_every and done % args.val_every == 0 and done < args.steps:
@@ -264,7 +310,10 @@ def main():
     shutil.copy(os.path.join(ROOT, "solutions", "gpt_model_def.py"), os.path.join(args.out, "model_def.py"))
     log(f"saved {args.out}/model.bin and model_def.py | total {time.time() - START:.0f}s "
         f"({(time.time() - START) / 3600:.3f} A10G-hours)")
-    evaluate(args.steps, "val", val_pools)  # after saving, so the recipe's output exists even if this is cut short
+    # after saving, so the recipe's output exists even if this is cut short; "val" is the same subset as the
+    # periodic evaluations (comparable along the run), "val_full" all held-out tokens
+    evaluate(args.steps, "val", val_pools, args.val_eval_tokens)
+    evaluate(args.steps, "val_full", val_pools)
     if args.dev_every:
         evaluate(args.steps, "dev", dev_sets)
 
