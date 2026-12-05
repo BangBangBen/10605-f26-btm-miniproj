@@ -33,6 +33,10 @@ import time
 
 START = time.time()  # the 2-hour limit counts everything, model loading included
 
+# The distillation loss allocates several vocabulary-sized float32 buffers per micro-batch; with the default
+# allocator they fragment the A10G's memory and can run out near its limit. Must be set before CUDA starts.
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 

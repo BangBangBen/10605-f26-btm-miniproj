@@ -25,6 +25,10 @@ import sys
 import time
 from dataclasses import asdict
 
+# The distillation loss allocates several vocabulary-sized float32 buffers per micro-batch; with the default
+# allocator they fragment the A10G's memory and can run out near its limit. Must be set before CUDA starts.
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np
 import torch
 import torch.nn.functional as F
