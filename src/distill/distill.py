@@ -56,7 +56,8 @@ def parse_args():
     p.add_argument("--eval-every", type=int, default=50, help="steps between poolval evaluations")
     p.add_argument("--eval-windows", type=int, default=16, help="poolval windows/domain for the curve")
     p.add_argument("--final-eval-windows", type=int, default=64)
-    p.add_argument("--compile", action="store_true", help="torch.compile the student")
+    p.add_argument("--compile", action="store_true", help="torch.compile the student and the teachers")
+    p.add_argument("--teacher-bf16", action="store_true", help="store teacher weights in bf16 (faster, less memory)")
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
@@ -95,7 +96,10 @@ def main():
     if args.alpha > 0:
         for d in DOMAINS:
             t = evalkit.load_params_into(evalkit.empty_model(header, "cpu"), P[f"expert_{d}"])
-            teachers[d] = t.to(device).eval().requires_grad_(False)  # fp32 weights, bf16 autocast
+            t = t.to(device).eval().requires_grad_(False)  # fp32 weights, bf16 autocast
+            if args.teacher_bf16:
+                t = t.to(torch.bfloat16)
+            teachers[d] = torch.compile(t) if args.compile else t
     del P, init_params
     fwd = torch.compile(student) if args.compile else student
     log(f"student init={args.init}, {sum(p.numel() for p in student.parameters()):,} params; "
