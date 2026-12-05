@@ -34,6 +34,8 @@ sys.path[:0] = [os.path.join(os.path.dirname(HERE), "common"), os.path.join(os.p
 import evalkit  # noqa: E402
 import gpt  # noqa: E402
 from merge import MergeConfig, merge  # noqa: E402
+sys.path.insert(0, HERE)
+from fused_loss import fused_distill_loss  # noqa: E402
 
 DOMAINS = evalkit.DOMAINS
 
@@ -57,6 +59,11 @@ def parse_args():
     p.add_argument("--eval-windows", type=int, default=16, help="poolval windows/domain for the curve")
     p.add_argument("--final-eval-windows", type=int, default=64)
     p.add_argument("--compile", action="store_true", help="torch.compile the student and the teachers")
+    p.add_argument("--loss-impl", default="autograd", choices=["autograd", "fused"],
+                   help="fused: chunked closed-form CE+KL gradient (src/distill/fused_loss.py), faster")
+    p.add_argument("--schedule", default="round", choices=["round", "deficit"],
+                   help="micro-batch domains: round = per-step rounding (ignores small weight differences), "
+                        "deficit = exact long-run proportions")
     p.add_argument("--teacher-bf16", action="store_true", help="store teacher weights in bf16 (faster, less memory)")
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--seed", type=int, default=0)
@@ -113,8 +120,17 @@ def main():
     dw = dw / dw.sum()
     accum = args.batch_size // args.micro_batch
 
+    seen = np.zeros(len(DOMAINS))
+
     def domain_schedule():
-        """Domains of the accum micro-batches of one step: as balanced as the weights allow."""
+        """Domains of the accum micro-batches of one step."""
+        if args.schedule == "deficit":  # pick the domain furthest below its target share, every micro-batch
+            doms = []
+            for _ in range(accum):
+                i = int(np.argmax(dw * (seen.sum() + 1) - seen))
+                seen[i] += 1
+                doms.append(DOMAINS[i])
+            return doms
         counts = np.floor(dw * accum).astype(int)
         for i in np.argsort(-(dw * accum - counts))[:accum - counts.sum()]:
             counts[i] += 1
@@ -156,6 +172,8 @@ def main():
     log(f"setup {setup_seconds:.0f}s")
     train_seconds, tokens = 0.0, 0
     evaluate(0, 0, 0.0)
+    dom_kl = {d: 0.0 for d in DOMAINS}
+    dom_n = {d: 0 for d in DOMAINS}
     for step in range(args.steps):
         sync()
         t0 = time.time()
@@ -166,6 +184,21 @@ def main():
             x, y = get_batch(d, args.micro_batch)
             with torch.autocast(device, dtype=torch.bfloat16):
                 logits = fwd(x)
+            if args.loss_impl == "fused":
+                t_logits = None
+                if args.alpha > 0:
+                    with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16):
+                        t_logits = teachers[d](x)
+                    t_logits = t_logits.view(-1, t_logits.size(-1))
+                loss, ce, kl = fused_distill_loss(logits.view(-1, logits.size(-1)), t_logits, y.reshape(-1),
+                                                  args.alpha, args.temp)
+                (loss / accum).backward()
+                stats["ce"] += ce.detach() / accum
+                stats["kl"] += kl.detach() / accum
+                dom_kl[d] += kl.detach()
+                dom_n[d] += 1
+                del logits, t_logits
+                continue
             logits = logits.float().view(-1, logits.size(-1))
             ce = F.cross_entropy(logits, y.reshape(-1))
             loss = (1 - args.alpha) * ce
@@ -177,6 +210,8 @@ def main():
                 kl = F.kl_div(s_logp, t_logp, log_target=True, reduction="batchmean") * args.temp ** 2
                 loss = loss + args.alpha * kl
                 stats["kl"] += kl.item() / accum
+                dom_kl[d] += kl.item()
+                dom_n[d] += 1
                 del t_logits, t_logp, s_logp
             (loss / accum).backward()
             stats["ce"] += ce.item() / accum
@@ -188,6 +223,12 @@ def main():
         train_seconds += time.time() - t0
         tokens += args.batch_size * T
         if (step + 1) % args.log_every == 0 or step + 1 == args.steps:
+            stats = {k: float(v) for k, v in stats.items()}
+            if args.alpha > 0:
+                log("  kl by domain: " + " ".join(f"{d} {float(dom_kl[d]) / max(dom_n[d], 1):.3f}" for d in DOMAINS)
+                    + " | micro-batches " + " ".join(str(dom_n[d]) for d in DOMAINS))
+                dom_kl = {d: 0.0 for d in DOMAINS}
+                dom_n = {d: 0 for d in DOMAINS}
             log(f"step {step + 1}/{args.steps} | ce {stats['ce']:.4f} | kl {stats['kl']:.4f} | lr {lr_at(step):.2e} "
                 f"| {tokens / 1e6:.1f}M tok | {tokens / max(train_seconds, 1e-9):,.0f} tok/s "
                 f"| mem {(torch.cuda.max_memory_allocated() if device == 'cuda' else 0) / 2**30:.1f}GB | wall {time.time() - wall0:.0f}s")
