@@ -9,6 +9,11 @@ optional Two-Stage router warmup, load-balancing auxiliary loss, and router z-lo
 Example:
     python3 src/moe/train_btx.py --out runs/btx_base --steps 500
     python3 src/moe/train_btx.py --out runs/btx_top2 --top2-layers 8,9,10,11 --router-warmup-steps 50
+    python3 src/moe/train_btx.py --out runs/btx_kd --kd-alpha 1.0   # distill from the domain experts
+
+With --kd-alpha > 0 the language-modelling loss is knowledge distillation (src/kd/kd_loss.py): each sequence's
+domain expert is its teacher, and the loss is kd_alpha * KL(teacher || student) + (1 - kd_alpha) * CE; the
+router's auxiliary and z losses are added as before.
 """
 
 import argparse
@@ -25,10 +30,11 @@ import torch
 import torch.nn.functional as F
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path[:0] = [os.path.join(ROOT, "code"), os.path.join(ROOT, "src", "moe")]
+sys.path[:0] = [os.path.join(ROOT, "code"), os.path.join(ROOT, "src", "moe"), os.path.join(ROOT, "src", "kd")]
 import data  # noqa: E402
 import gpt  # noqa: E402
 from btx_model_def import BTXConfig, BTXGPT  # noqa: E402
+from kd_loss import DomainTeachers, distill_loss  # noqa: E402  knowledge-distillation interface
 
 DOMAINS = ["math", "code", "medicine", "history"]
 
@@ -119,6 +125,19 @@ def parse_args():
     )
     parser.add_argument("--compile", action="store_true", help="wrap model with torch.compile")
     parser.add_argument("--seed", type=int, default=0, help="random seed")
+    parser.add_argument(
+        "--kd-alpha",
+        type=float,
+        default=0.0,
+        help="knowledge distillation weight: loss = a * KL(domain expert || student) + (1 - a) * CE; 0 disables",
+    )
+    parser.add_argument("--kd-tau", type=float, default=1.0, help="distillation temperature")
+    parser.add_argument(
+        "--kd-generalist-weight",
+        type=float,
+        default=0.0,
+        help="teacher = (1 - w) * domain expert + w * generalist, mixed in probability space",
+    )
     return parser.parse_args()
 
 
@@ -494,6 +513,7 @@ def main():
     assert args.val_tokens >= 0, "--val-tokens must be >= 0"
     assert args.save_every >= 0, "--save-every must be >= 0"
     assert 0.0 <= args.min_lr_ratio <= 1.0, "--min-lr-ratio must be in [0, 1]"
+    assert 0.0 <= args.kd_alpha <= 1.0, "--kd-alpha must be in [0, 1]"
     if not torch.cuda.is_available():
         raise SystemExit("PyTorch sees no GPU: check nvidia-smi, and install torch==2.10.0 as in the README")
 
@@ -549,6 +569,17 @@ def main():
             f"top2_layers={raw_model.config.top2_layers}"
         )
 
+        # Optional knowledge distillation: the four experts as frozen teachers
+        teachers = None
+        if args.kd_alpha > 0:
+            teachers = DomainTeachers(
+                os.path.join(ROOT, "models"),
+                device,
+                tau=args.kd_tau,
+                generalist_weight=args.kd_generalist_weight,
+            )
+            log(f"kd: alpha={args.kd_alpha} | {teachers.describe()}")
+
         # ---- 3. Data: internal train/val split from pool/<domain>.bin (never touch dev/) -------------
         if args.val_tokens > 0:
             assert args.val_tokens > seq_len, (
@@ -581,20 +612,24 @@ def main():
         rng = np.random.default_rng(args.seed)
 
         def get_batch(n):
-            rows = []
+            """n training windows: inputs, next-token targets, and each window's domain index (for KD)."""
+            rows, doms = [], []
             if args.balanced_microbatch:
                 per_domain = n // len(train_pool_list)
-                for pool in train_pool_list:
+                for i, pool in enumerate(train_pool_list):
                     for _ in range(per_domain):
                         start = rng.integers(len(pool) - seq_len - 1)
                         rows.append(pool[start : start + seq_len + 1])
+                        doms.append(i)
             else:
                 for _ in range(n):
-                    pool = train_pool_list[rng.integers(len(train_pool_list))]
+                    i = rng.integers(len(train_pool_list))
+                    pool = train_pool_list[i]
                     start = rng.integers(len(pool) - seq_len - 1)
                     rows.append(pool[start : start + seq_len + 1])
+                    doms.append(int(i))
             xy = torch.from_numpy(np.stack(rows).astype(np.int64)).to(device)
-            return xy[:, :-1], xy[:, 1:]
+            return xy[:, :-1], xy[:, 1:], doms
 
         # ---- 4. Optimizer (muP groups + router LR mult) & cosine LR schedule -------------------------
         param_groups = btx_optimizer_groups(
@@ -694,29 +729,40 @@ def main():
                 group["lr"] = base * group["lr_mult"]
 
             step_ce = 0.0
+            step_kd = 0.0
             step_aux = 0.0
             step_z = 0.0
             step_fracs = None
 
             for _ in range(accum):
-                x, y = get_batch(args.micro_batch)
+                x, y, doms = get_batch(args.micro_batch)
                 with torch.autocast(device, dtype=torch.bfloat16):
                     logits, aux_loss, z_loss, fracs = model(x, return_aux=True)
-                ce_loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.reshape(-1))
+                logits_flat = logits.float().view(-1, logits.size(-1))
+                if teachers is not None:
+                    lm_loss, kd_parts = distill_loss(
+                        logits_flat, y.reshape(-1), teachers.logprobs(x, doms), alpha=args.kd_alpha, tau=args.kd_tau
+                    )
+                    ce_val = kd_parts["ce"]
+                    step_kd += kd_parts["kd"] / accum
+                else:
+                    lm_loss = F.cross_entropy(logits_flat, y.reshape(-1))
+                    ce_val = lm_loss.item()
+                del logits_flat
                 aux_loss_f = aux_loss.float()
                 z_loss_f = z_loss.float()
-                loss = ce_loss + args.aux_coef * aux_loss_f + args.z_coef * z_loss_f
+                loss = lm_loss + args.aux_coef * aux_loss_f + args.z_coef * z_loss_f
                 if not torch.isfinite(loss):
                     err_msg = (
                         f"Non-finite loss at step {step + 1}/{args.steps}: "
-                        f"loss={loss.item()} (ce={ce_loss.item()}, "
+                        f"loss={loss.item()} (ce={ce_val}, "
                         f"aux={aux_loss_f.item()}, z={z_loss_f.item()})"
                     )
                     log(f"ERROR: {err_msg}")
                     raise RuntimeError(err_msg)
                 (loss / accum).backward()
 
-                step_ce += ce_loss.item() / accum
+                step_ce += ce_val / accum
                 step_aux += aux_loss_f.item() / accum
                 step_z += z_loss_f.item() / accum
                 f_tensor = _normalize_fracs(fracs)
@@ -757,7 +803,9 @@ def main():
                 frac_str = "[" + ", ".join(f"{v:.3f}" for v in mean_fracs) + "]"
                 peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
                 log(
-                    f"step {step_num}/{args.steps} | ce {step_ce:.4f} | aux {step_aux:.4f} | "
+                    f"step {step_num}/{args.steps} | ce {step_ce:.4f} | "
+                    + (f"kd {step_kd:.4f} | " if teachers is not None else "")
+                    + f"aux {step_aux:.4f} | "
                     f"z {step_z:.4f} | lr {cur_lr:.2e} | load {frac_str} "
                     f"(min {min_frac:.3f}, max {max_frac:.3f}) | {elapsed:.0f}s | vram {peak_gb:.2f}GiB"
                 )

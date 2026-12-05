@@ -26,7 +26,6 @@ elapsed wall-clock time from the start of the script, for plotting loss against 
 
 import argparse
 import json
-import math
 import os
 import shutil
 import sys
@@ -36,15 +35,13 @@ START = time.time()  # the 2-hour limit counts everything, model loading include
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-import torch.nn.functional as F  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(ROOT, "code"))
+sys.path[:0] = [os.path.join(ROOT, "code"), os.path.dirname(os.path.abspath(__file__))]
 import data  # noqa: E402
 import gpt  # noqa: E402
 from create_submission import file_loss  # noqa: E402  the leaderboard's own metric
-
-DOMAINS = ["math", "code", "medicine", "history"]
+from kd_loss import DOMAINS, DomainTeachers, distill_loss  # noqa: E402  the distillation interface
 
 
 def parse_args():
@@ -125,19 +122,13 @@ def main():
     log(f"student: {sum(p.numel() for p in model.parameters()):,} parameters from {init_path}")
 
     use_teacher = max(args.alpha, args.alpha_end) > 0
-    w_gen = args.generalist_weight
-    teachers = {}
+    teachers = None
     if use_teacher:
-        if w_gen < 1:
-            teachers.update({d: gpt.load(checkpoint(f"expert_{d}"), device).eval() for d in DOMAINS})
-        if w_gen > 0:
-            teachers["generalist"] = gpt.load(checkpoint("generalist"), device).eval()
-        for t in teachers.values():
-            t.requires_grad_(False)
-        log(f"teachers: {sorted(teachers)} (generalist weight {w_gen})")
+        teachers = DomainTeachers(args.models, device, tau=args.tau, generalist_weight=args.generalist_weight,
+                                  compile=args.compile)
+        log(teachers.describe())
 
     train_model = torch.compile(model) if args.compile else model  # evaluation uses the uncompiled module
-    run_teacher = {k: (torch.compile(t) if args.compile else t) for k, t in teachers.items()}
 
     # ---- 3. Data: the pools, minus a held-out tail per domain ---------------------------------------
     train_pools, val_pools = {}, {}
@@ -166,49 +157,7 @@ def main():
             return [DOMAINS[i] for i in order]
         return [DOMAINS[i] for i in rng.integers(len(DOMAINS), size=accum)]
 
-    # ---- 4. Teacher targets ---------------------------------------------------------------------------
-    @torch.no_grad()  # not inference_mode: the targets are saved for the student's backward pass
-    def teacher_logprobs(d, x):
-        """log p_teacher(. | context) at temperature tau, [batch * length, vocab] in float32."""
-        parts = []
-        if w_gen < 1:
-            parts.append((1 - w_gen, run_teacher[d]))
-        if w_gen > 0:
-            parts.append((w_gen, run_teacher["generalist"]))
-        logp = None
-        for weight, teacher in parts:
-            with torch.autocast(device, dtype=torch.bfloat16):
-                logits = teacher(x)
-            lp = F.log_softmax(logits.float().flatten(0, 1) / args.tau, dim=-1)
-            del logits
-            lp = lp + math.log(weight) if weight < 1 else lp
-            logp = lp if logp is None else torch.logaddexp(logp, lp)
-        return logp
-
-    @torch.no_grad()
-    def mince_logprobs(x, y):
-        """Per sequence, the expert with the lowest next-token loss on it: (log probs [batch * length, vocab]
-        at temperature tau, index into DOMAINS of each sequence's chosen expert)."""
-        best_logp = best_ce = choice = None
-        for i, e in enumerate(DOMAINS):
-            with torch.autocast(device, dtype=torch.bfloat16):
-                logits = run_teacher[e](x)
-            lp = F.log_softmax(logits.float() / args.tau, dim=-1)  # [batch, length, vocab]
-            if args.tau == 1:
-                ce = -lp.gather(-1, y.unsqueeze(-1)).squeeze(-1).mean(1)
-            else:
-                ce = F.cross_entropy(logits.float().transpose(1, 2), y, reduction="none").mean(1)
-            del logits
-            if best_logp is None:
-                best_logp, best_ce, choice = lp, ce, torch.zeros_like(y[:, 0])
-                continue
-            for b in (ce < best_ce).nonzero().flatten().tolist():  # row by row: no second full-size buffer
-                best_logp[b].copy_(lp[b])
-                best_ce[b], choice[b] = ce[b], i
-            del lp
-        return best_logp.flatten(0, 1), choice
-
-    # ---- 5. Optimizer: AdamW with the muP groups, linear warmup then linear decay to zero -------------
+    # ---- 4. Optimizer: AdamW with the muP groups, linear warmup then linear decay to zero -------------
     optimizer = torch.optim.AdamW(gpt.optimizer_groups(model, args.weight_decay), lr=args.lr, betas=(0.9, 0.95),
                                   eps=1e-8, fused=device == "cuda")
 
@@ -220,7 +169,7 @@ def main():
     def alpha_at(step):
         return args.alpha + (args.alpha_end - args.alpha) * step / max(1, args.steps - 1)
 
-    # ---- 6. Evaluation: the leaderboard's metric on held-out pool tokens (and optionally dev) ---------
+    # ---- 5. Evaluation: the leaderboard's metric on held-out pool tokens (and optionally dev) ---------
     tokens_seen = 0
     eval_seconds = [0.0]  # time spent evaluating, left out of the per-step timing
 
@@ -240,7 +189,7 @@ def main():
                                        "mean": mean}) + "\n")
         metrics_file.flush()
 
-    # ---- 7. Train loop ----------------------------------------------------------------------------------
+    # ---- 6. Train loop ----------------------------------------------------------------------------------
     log(f"setup done in {time.time() - START:.0f}s; {accum} micro-batches of {args.micro_batch} per step")
     train_start = time.time()
     for step in range(args.steps):
@@ -253,32 +202,19 @@ def main():
             target = y.reshape(-1)
             logp_t = None
             if use_teacher and args.teacher_select == "mince":
-                logp_t, choice = mince_logprobs(x, y)
+                logp_t, choice = teachers.mince_logprobs(x, y)
                 stats["own_teacher"] += (choice == DOMAINS.index(d)).float().mean().item() / accum
             elif use_teacher:
-                logp_t = teacher_logprobs(d, x)
+                logp_t = teachers.domain_logprobs(d, x)
             with torch.autocast(device, dtype=torch.bfloat16):
                 logits = train_model(x)
             logits = logits.float().flatten(0, 1)
-            logp_s = F.log_softmax(logits / args.tau, dim=-1) if use_teacher else None
-            loss = 0.0
-            if use_teacher:
-                kd = F.kl_div(logp_s, logp_t, log_target=True, reduction="batchmean") * args.tau ** 2
-                loss = loss + alpha * kd
-                stats["kd"] += kd.item() / accum
-            if alpha < 1 or not use_teacher:
-                ce = F.nll_loss(logp_s, target) if (use_teacher and args.tau == 1) else F.cross_entropy(logits, target)
-                loss = loss + (1 - alpha) * ce
-                stats["ce"] += ce.item() / accum
-            else:  # pure KD: still report the student's next-token loss on this batch
-                with torch.no_grad():
-                    lp = logp_s if args.tau == 1 else F.log_softmax(logits, dim=-1)
-                    stats["ce"] += F.nll_loss(lp, target).item() / accum
-            if use_teacher and args.tau == 1:
-                stats["teacher_ce"] += F.nll_loss(logp_t, target).item() / accum
+            loss, parts = distill_loss(logits, target, logp_t, alpha=alpha, tau=args.tau)
+            for key, value in parts.items():
+                stats[key] += value / accum
             (loss / accum).backward()
             stats["loss"] += loss.item() / accum
-            del logits, logp_s, logp_t, loss
+            del logits, logp_t, loss
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
@@ -304,7 +240,7 @@ def main():
         if args.dev_every and done % args.dev_every == 0 and done < args.steps:
             evaluate(done, "dev", dev_sets)
 
-    # ---- 8. Save: the weights in the released format, and the model definition --------------------------
+    # ---- 7. Save: the weights in the released format, and the model definition --------------------------
     gpt.write_checkpoint(os.path.join(args.out, "model.bin"), header, dict(model.named_parameters()),
                          dtype=torch.float32)
     shutil.copy(os.path.join(ROOT, "solutions", "gpt_model_def.py"), os.path.join(args.out, "model_def.py"))
